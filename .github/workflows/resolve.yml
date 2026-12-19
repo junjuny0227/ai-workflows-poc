@@ -81,7 +81,7 @@ jobs:
           fi
           jq -c '.[]' .ai-out/replies.json | while read -r r; do
             id=$(jq -r .id <<<"$r"); body=$(jq -r .reply <<<"$r")
-            [ -n "$sha" ] && body="$body (commit $sha)"
+            if [ -n "$sha" ] && [[ "$body" == 반영함* ]]; then body="$body (commit $sha)"; fi
             gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/comments/$id/replies" -f body="$body" >/dev/null
           done
           gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "/review"
