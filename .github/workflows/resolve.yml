@@ -1,0 +1,87 @@
+name: resolve
+on:
+  workflow_call:
+    inputs:
+      owner: { type: string, required: true }
+      pr: { type: number, required: true }
+
+permissions: {}
+
+jobs:
+  resolve:
+    runs-on: [self-hosted, "${{ inputs.owner }}"]
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      PR: ${{ inputs.pr }}
+      MAX_ROUNDS: 2
+    steps:
+      - name: "[script] find PR head"
+        id: head
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: echo "ref=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with: { ref: "${{ steps.head.outputs.ref }}", persist-credentials: false }
+      - uses: actions/checkout@v5
+        with:
+          repository: junjuny0227/ai-workflows-poc
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .ai-workflows
+          persist-credentials: false
+
+      - name: "[script] gather open comments + round limit"
+        id: gather
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -euo pipefail
+          mkdir -p .ai-in .ai-out
+          rounds=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --jq '[.[] | select(.user.login=="github-actions[bot]" and (.body|startswith("/review")))] | length')
+          if [ "$rounds" -ge "$MAX_ROUNDS" ]; then
+            gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "**결정 필요:** 리뷰 반영이 ${MAX_ROUNDS}라운드를 넘었습니다. 사람이 확인해 주세요."
+            gh pr edit "$PR" -R "$GITHUB_REPOSITORY" --add-label needs-human
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > .ai-in/all.json
+          # top-level comments that nobody (bot) has replied to yet
+          jq -s 'add | (map(select(.in_reply_to_id != null) | .in_reply_to_id)) as $replied
+                 | map(select(.in_reply_to_id == null and (.id as $i | $replied | index($i) | not)))
+                 | map({id, user: .user.login, path, line, body})' .ai-in/all.json > .ai-in/comments.json
+          n=$(jq length .ai-in/comments.json); echo "open comments: $n"
+          [ "$n" -gt 0 ] || echo "skip=true" >> "$GITHUB_OUTPUT"
+
+      - name: "[AI] resolve (no GitHub token)"
+        if: steps.gather.outputs.skip != 'true'
+        run: |
+          unset GH_TOKEN GITHUB_TOKEN
+          claude -p "$(cat .ai-workflows/prompts/resolve.md)" \
+            --setting-sources project \
+            --append-system-prompt-file .ai-workflows/team-guide.md \
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(npm test),Bash(node --test:*)" \
+            --disallowedTools "Bash(gh:*),Bash(git push:*),Bash(curl:*),WebFetch" \
+            --max-turns 40 | tee .ai-out/ai-log.txt
+
+      - name: "[script] verify, push, reply, request re-review"
+        if: steps.gather.outputs.skip != 'true'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -euo pipefail
+          if git diff --name-only HEAD | grep -E '^\.github/'; then echo "AI touched .github/ - abort"; exit 1; fi
+          npm test
+          sha=""
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git -c user.name="ai-pipeline[bot]" -c user.email="ai-pipeline@users.noreply.github.com" \
+              commit -m "fix: apply review comments on #$PR" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
+            AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64)
+            git -c credential.helper= -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+              push origin "HEAD:refs/heads/${{ steps.head.outputs.ref }}"
+            sha=$(git rev-parse --short HEAD)
+          fi
+          jq -c '.[]' .ai-out/replies.json | while read -r r; do
+            id=$(jq -r .id <<<"$r"); body=$(jq -r .reply <<<"$r")
+            [ -n "$sha" ] && body="$body (commit $sha)"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/comments/$id/replies" -f body="$body" >/dev/null
+          done
+          gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "/review"

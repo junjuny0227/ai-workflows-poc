@@ -1,0 +1,71 @@
+name: implement
+on:
+  workflow_call:
+    inputs:
+      owner: { type: string, required: true, description: "assignee = runner label" }
+      issue: { type: number, required: true }
+
+permissions: {}
+
+jobs:
+  implement:
+    runs-on: [self-hosted, "${{ inputs.owner }}"]
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      BRANCH: ai/issue-${{ inputs.issue }}
+      ISSUE: ${{ inputs.issue }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v5
+        with:
+          repository: junjuny0227/ai-workflows-poc
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .ai-workflows
+          persist-credentials: false
+
+      - name: "[script] gather issue"
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          echo "job.workflow_sha='${{ job.workflow_sha }}'  ai-workflows HEAD=$(git -C .ai-workflows rev-parse HEAD)"
+          mkdir -p .ai-in .ai-out
+          gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title,body \
+            --jq '"# " + .title + "\n\n" + .body' > .ai-in/issue.md
+
+      - name: "[AI] implement (no GitHub token)"
+        run: |
+          unset GH_TOKEN GITHUB_TOKEN
+          echo "env tokens visible to AI step: $(env | grep -ciE '^(GH|GITHUB)_TOKEN=' || true)"
+          claude -p "$(cat .ai-workflows/prompts/implement.md)" \
+            --setting-sources project \
+            --append-system-prompt-file .ai-workflows/team-guide.md \
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(npm test),Bash(node --test:*)" \
+            --disallowedTools "Bash(gh:*),Bash(git push:*),Bash(curl:*),WebFetch" \
+            --max-turns 40 | tee .ai-out/ai-log.txt
+
+      - name: "[script] verify, commit, push, open PR"
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -euo pipefail
+          if [ -f .ai-out/needs-human.md ]; then
+            gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file .ai-out/needs-human.md
+            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label needs-human
+            exit 0
+          fi
+          if git diff --name-only HEAD | grep -E '^\.github/'; then echo "AI touched .github/ - abort"; exit 1; fi
+          npm test
+          git switch -c "$BRANCH"
+          git add -A
+          git -c user.name="ai-pipeline[bot]" -c user.email="ai-pipeline@users.noreply.github.com" \
+            commit -m "feat: resolve #$ISSUE" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64)
+          git -c credential.helper= -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+            push --force origin "HEAD:refs/heads/$BRANCH"
+          { cat .ai-out/summary.md; printf '\n\nCloses #%s\n' "$ISSUE"; } > .ai-out/body.md
+          gh pr create -R "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
+            --title "$(gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title --jq .title)" \
+            --body-file .ai-out/body.md --assignee "${{ inputs.owner }}" --label ai-generated
