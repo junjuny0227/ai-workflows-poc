@@ -1,0 +1,88 @@
+name: review
+on:
+  workflow_call:
+    inputs:
+      reviewer: { type: string, required: true, description: "requested reviewer = runner label" }
+      pr: { type: number, required: true }
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: [self-hosted, "${{ inputs.reviewer }}"]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      PR: ${{ inputs.pr }}
+    steps:
+      - name: "[script] check reviewer gh login"
+        run: |
+          login=$(gh api user --jq .login 2>/dev/null || true)
+          if [ "$login" != "${{ inputs.reviewer }}" ]; then
+            echo "::error::이 PC의 gh 로그인('${login:-없음}')이 리뷰어(${{ inputs.reviewer }})와 다릅니다."; exit 1
+          fi
+      - name: "[script] find PR head"
+        id: head
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid \
+            --jq '"ref=" + .headRefName, "sha=" + .headRefOid' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with: { ref: "${{ steps.head.outputs.ref }}", persist-credentials: false }
+      - uses: actions/checkout@v5
+        with:
+          repository: junjuny0227/ai-workflows-poc
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .ai-workflows
+          persist-credentials: false
+
+      - name: "[script] gather PR"
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -euo pipefail
+          mkdir -p .ai-in .ai-out
+          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json title,body --jq '"# " + .title + "\n\n" + .body' > .ai-in/pr.md
+          gh pr diff "$PR" -R "$GITHUB_REPOSITORY" > .ai-in/diff.patch
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" \
+            --jq '[.[] | {user: .user.login, path, line, body}]' > .ai-in/existing-comments.json
+
+      - name: "[AI] review (no GitHub token)"
+        run: |
+          unset GH_TOKEN GITHUB_TOKEN
+          claude -p "$(cat .ai-workflows/prompts/review.md)" \
+            --setting-sources project \
+            --append-system-prompt-file .ai-workflows/team-guide.md \
+            --allowedTools "Read,Glob,Grep,Write,Skill" \
+            --disallowedTools "Bash,WebFetch" \
+            --max-turns 30 | tee .ai-out/ai-log.txt
+          git diff --quiet || { echo "::error::리뷰 단계에서 소스가 바뀌었습니다"; exit 1; }
+
+      - name: "[script] post review as the reviewer"
+        run: |
+          set -euo pipefail
+          # keep only comments whose line exists on the RIGHT side of the diff; others go to the body
+          python3 - <<'EOF'
+          import json, re
+          valid, path, n = {}, None, 0
+          for l in open(".ai-in/diff.patch", encoding="utf-8"):
+              if l.startswith("+++ "): path = l[6:].strip(); valid.setdefault(path, set()); continue
+              m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", l)
+              if m: n = int(m.group(1)); continue
+              if path and not l.startswith(("-", "\\", "diff ", "index ", "--- ")):
+                  valid[path].add(n); n += 1
+          r = json.load(open(".ai-out/review.json", encoding="utf-8"))
+          ok, rest = [], []
+          for c in r.get("comments", []):
+              (ok if c.get("line") in valid.get(c.get("path"), ()) else rest).append(c)
+          body = "**AI 2차 리뷰** (review-pr)\n\n" + r.get("summary", "")
+          body += "".join(f"\n\n- `{c.get('path')}:{c.get('line')}` {c.get('body')}" for c in rest)
+          out = {"commit_id": "${{ steps.head.outputs.sha }}", "event": "COMMENT", "body": body,
+                 "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]} for c in ok]}
+          json.dump(out, open(".ai-out/post.json", "w", encoding="utf-8"), ensure_ascii=False)
+          print(f"inline={len(ok)} moved_to_body={len(rest)}")
+          EOF
+          # posted with the reviewer's own gh login, so it is a human-account event and triggers resolve
+          env -u GH_TOKEN gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input .ai-out/post.json \
+            --jq '"review posted by " + .user.login'
