@@ -28,6 +28,16 @@ jobs:
           path: .ai-workflows
           persist-credentials: false
 
+      - name: "[script] check owner gh login"
+        run: |
+          login=$(gh api user --jq .login 2>/dev/null || true)
+          if [ "$login" != "${{ inputs.owner }}" ]; then
+            echo "::error::이 PC의 gh 로그인('${login:-없음}')이 담당자(${{ inputs.owner }})와 다릅니다. 'gh auth login' 또는 'gh auth switch -u ${{ inputs.owner }}'을 해 주세요."
+            exit 1
+          fi
+          id=$(gh api user --jq .id)
+          echo "GIT_AUTHOR=${{ inputs.owner }}" >> "$GITHUB_ENV"
+          echo "GIT_EMAIL=$id+${{ inputs.owner }}@users.noreply.github.com" >> "$GITHUB_ENV"
       - name: "[script] gather issue"
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
@@ -60,12 +70,12 @@ jobs:
           npm test
           git switch -c "$BRANCH"
           git add -A
-          git -c user.name="ai-pipeline[bot]" -c user.email="ai-pipeline@users.noreply.github.com" \
+          git -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
             commit -m "feat: resolve #$ISSUE" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
-          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64)
-          git -c credential.helper= -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+          # push and PR as the owner, via this PC's gh login (not GITHUB_TOKEN)
+          env -u GH_TOKEN git -c credential.helper= -c credential.helper='!gh auth git-credential' \
             push --force origin "HEAD:refs/heads/$BRANCH"
           { cat .ai-out/summary.md; printf '\n\nCloses #%s\n' "$ISSUE"; } > .ai-out/body.md
-          gh pr create -R "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
+          env -u GH_TOKEN gh pr create -R "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
             --title "$(gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title --jq .title)" \
             --body-file .ai-out/body.md --assignee "${{ inputs.owner }}" --label ai-generated

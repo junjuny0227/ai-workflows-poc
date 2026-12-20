@@ -31,6 +31,16 @@ jobs:
           path: .ai-workflows
           persist-credentials: false
 
+      - name: "[script] check owner gh login"
+        run: |
+          login=$(gh api user --jq .login 2>/dev/null || true)
+          if [ "$login" != "${{ inputs.owner }}" ]; then
+            echo "::error::이 PC의 gh 로그인('${login:-없음}')이 담당자(${{ inputs.owner }})와 다릅니다. 'gh auth login' 또는 'gh auth switch -u ${{ inputs.owner }}'을 해 주세요."
+            exit 1
+          fi
+          id=$(gh api user --jq .id)
+          echo "GIT_AUTHOR=${{ inputs.owner }}" >> "$GITHUB_ENV"
+          echo "GIT_EMAIL=$id+${{ inputs.owner }}@users.noreply.github.com" >> "$GITHUB_ENV"
       - name: "[script] gather open comments + round limit"
         id: gather
         env: { GH_TOKEN: "${{ github.token }}" }
@@ -44,6 +54,8 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > .ai-in/all.json
+          # replies and /review stay on GITHUB_TOKEN on purpose: posted as the owner they
+          # would fire pull_request_review again and loop.
           # top-level comments that nobody (bot) has replied to yet
           jq -s 'add | (map(select(.in_reply_to_id != null) | .in_reply_to_id)) as $replied
                  | map(select(.in_reply_to_id == null and (.id as $i | $replied | index($i) | not)))
@@ -72,10 +84,9 @@ jobs:
           sha=""
           if [ -n "$(git status --porcelain)" ]; then
             git add -A
-            git -c user.name="ai-pipeline[bot]" -c user.email="ai-pipeline@users.noreply.github.com" \
+            git -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
               commit -m "fix: apply review comments on #$PR" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
-            AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64)
-            git -c credential.helper= -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+            env -u GH_TOKEN git -c credential.helper= -c credential.helper='!gh auth git-credential' \
               push origin "HEAD:refs/heads/${{ steps.head.outputs.ref }}"
             sha=$(git rev-parse --short HEAD)
           fi
