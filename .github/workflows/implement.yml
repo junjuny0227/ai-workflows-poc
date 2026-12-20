@@ -48,15 +48,7 @@ jobs:
 
       - name: "[AI] implement (no GitHub token)"
         run: |
-          unset GH_TOKEN GITHUB_TOKEN
-          echo "env tokens visible to AI step: $(env | grep -ciE '^(GH|GITHUB)_TOKEN=' || true)"
-          claude -p "$(cat .ai-workflows/prompts/implement.md)" \
-            --setting-sources project \
-            --append-system-prompt-file .ai-workflows/team-guide.md \
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(npm test),Bash(node --test:*)" \
-            --disallowedTools "Bash(gh:*),Bash(git push:*),Bash(curl:*),WebFetch" \
-            --max-turns 40 | tee .ai-out/ai-log.txt
-
+          bash .ai-workflows/scripts/run-agent.sh .ai-workflows/prompts/implement.md edit | tee .ai-out/ai-log.txt
       - name: "[script] verify, commit, push, open PR"
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
@@ -70,6 +62,7 @@ jobs:
           npm test
           git switch -c "$BRANCH"
           git add -A
+          bash .ai-workflows/scripts/guard-secrets.sh
           git -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
             commit -m "feat: resolve #$ISSUE" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
           # push and PR as the owner, via this PC's gh login (not GITHUB_TOKEN)

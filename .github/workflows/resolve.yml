@@ -66,14 +66,7 @@ jobs:
       - name: "[AI] resolve (no GitHub token)"
         if: steps.gather.outputs.skip != 'true'
         run: |
-          unset GH_TOKEN GITHUB_TOKEN
-          claude -p "$(cat .ai-workflows/prompts/resolve.md)" \
-            --setting-sources project \
-            --append-system-prompt-file .ai-workflows/team-guide.md \
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(npm test),Bash(node --test:*)" \
-            --disallowedTools "Bash(gh:*),Bash(git push:*),Bash(curl:*),WebFetch" \
-            --max-turns 40 | tee .ai-out/ai-log.txt
-
+          bash .ai-workflows/scripts/run-agent.sh .ai-workflows/prompts/resolve.md edit | tee .ai-out/ai-log.txt
       - name: "[script] verify, push, reply, request re-review"
         if: steps.gather.outputs.skip != 'true'
         env: { GH_TOKEN: "${{ github.token }}" }
@@ -84,6 +77,7 @@ jobs:
           sha=""
           if [ -n "$(git status --porcelain)" ]; then
             git add -A
+            bash .ai-workflows/scripts/guard-secrets.sh
             git -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
               commit -m "fix: apply review comments on #$PR" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
             env -u GH_TOKEN git -c credential.helper= -c credential.helper='!gh auth git-credential' \

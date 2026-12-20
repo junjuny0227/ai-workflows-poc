@@ -50,15 +50,8 @@ jobs:
 
       - name: "[AI] review (no GitHub token)"
         run: |
-          unset GH_TOKEN GITHUB_TOKEN
-          claude -p "$(cat .ai-workflows/prompts/review.md)" \
-            --setting-sources project \
-            --append-system-prompt-file .ai-workflows/team-guide.md \
-            --allowedTools "Read,Glob,Grep,Write,Skill" \
-            --disallowedTools "Bash,WebFetch" \
-            --max-turns 30 | tee .ai-out/ai-log.txt
+          bash .ai-workflows/scripts/run-agent.sh .ai-workflows/prompts/review.md review | tee .ai-out/ai-log.txt
           git diff --quiet || { echo "::error::리뷰 단계에서 소스가 바뀌었습니다"; exit 1; }
-
       - name: "[script] post review as the reviewer"
         run: |
           set -euo pipefail
