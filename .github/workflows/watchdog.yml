@@ -1,0 +1,45 @@
+name: watchdog
+# Skips a reviewer whose PC (runner) did not pick up the review job in time, and moves the chain on.
+on:
+  workflow_call:
+    inputs:
+      stale_minutes: { type: number, default: 30 }
+      team_reviewers: { type: string, required: true }
+
+permissions: {}
+
+jobs:
+  skip-offline-reviewers:
+    runs-on: ubuntu-latest
+    permissions: { actions: write, pull-requests: write, contents: read }
+    env: { GH_TOKEN: "${{ github.token }}", STALE: "${{ inputs.stale_minutes }}" }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: junjuny0227/ai-workflows-poc
+          ref: ${{ job.workflow_sha || 'main' }}
+          path: .ai-workflows
+          persist-credentials: false
+      - name: "[script] find review jobs stuck in queue"
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d "-$STALE minutes" +%Y-%m-%dT%H:%M:%SZ)
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ai.yml/runs?per_page=50" \
+            --jq '.workflow_runs[] | select(.status != "completed" and (.display_title | startswith("review #"))) | "\(.id) \(.display_title)"' |
+          while read -r id _ prn reviewer; do
+            pr=${prn#\#}
+            stuck=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+              --jq "[.jobs[] | select(.status == \"queued\" and .created_at < \"$cutoff\")] | length")
+            [ "$stuck" -gt 0 ] || continue
+            echo "skip $reviewer on #$pr (run $id queued since before $cutoff)"
+            gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/pulls/$pr/requested_reviewers" -f "reviewers[]=$reviewer" --silent || true
+            bash .ai-workflows/scripts/review-chain.sh skip "$pr" "$reviewer"
+            owner=$(gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json assignees --jq '.assignees[0].login')
+            next=$(bash .ai-workflows/scripts/review-chain.sh start-next "$pr" "$owner" "${{ inputs.team_reviewers }}")
+            echo "  next: $next"
+            # chain finished by a skip -> no review event will arrive, so start the author's resolve here
+            if [ "$next" = none ]; then
+              gh workflow run ai.yml -R "$GITHUB_REPOSITORY" -f job=resolve -f pr="$pr" -f owner="$owner"
+            fi
+          done

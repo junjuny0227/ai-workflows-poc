@@ -4,6 +4,8 @@ on:
     inputs:
       reviewer: { type: string, required: true, description: "requested reviewer = runner label" }
       pr: { type: number, required: true }
+      owner: { type: string, required: true, description: "PR author (excluded from the chain)" }
+      team_reviewers: { type: string, required: true, description: "comma-separated, in review order" }
 
 permissions: {}
 
@@ -13,7 +15,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
+      actions: write
     env:
       PR: ${{ inputs.pr }}
     steps:
@@ -45,8 +48,12 @@ jobs:
           mkdir -p .ai-in .ai-out
           gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json title,body --jq '"# " + .title + "\n\n" + .body' > .ai-in/pr.md
           gh pr diff "$PR" -R "$GITHUB_REPOSITORY" > .ai-in/diff.patch
+          # earlier reviews (bot and previous reviewers in the chain): inline comments and review bodies
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" \
-            --jq '[.[] | {user: .user.login, path, line, body}]' > .ai-in/existing-comments.json
+            --jq '.[] | {user: .user.login, path, line, body}' > .ai-in/c.jsonl
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+            --jq '.[] | select((.body // "") != "") | {user: .user.login, path: null, line: null, body}' >> .ai-in/c.jsonl
+          jq -s . .ai-in/c.jsonl > .ai-in/existing-comments.json
 
       - name: "[AI] review (no GitHub token)"
         run: |
@@ -79,3 +86,9 @@ jobs:
           # posted with the reviewer's own gh login, so it is a human-account event and triggers resolve
           env -u GH_TOKEN gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input .ai-out/post.json \
             --jq '"review posted by " + .user.login'
+
+      - name: "[script] hand over to the next reviewer"
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          next=$(bash .ai-workflows/scripts/review-chain.sh start-next "$PR" "${{ inputs.owner }}" "${{ inputs.team_reviewers }}")
+          echo "next reviewer: $next"

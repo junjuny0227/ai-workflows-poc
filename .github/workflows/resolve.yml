@@ -5,7 +5,7 @@ on:
       owner: { type: string, required: true }
       pr: { type: number, required: true }
       bot_login: { type: string, required: true, description: "1st-review bot account, e.g. themoment-code-assist[bot]" }
-      team_reviewers: { type: string, required: true, description: "comma-separated 2nd reviewers" }
+      team_reviewers: { type: string, required: true, description: "comma-separated 2nd reviewers, in review order" }
       bot_max_reviews: { type: number, default: 2, description: "bot reviews: on open + once after changes" }
 
 permissions: {}
@@ -17,6 +17,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     env:
       PR: ${{ inputs.pr }}
       BOT: ${{ inputs.bot_login }}
@@ -55,6 +56,13 @@ jobs:
           if gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx 'review:team'; then
             stage=team; else stage=bot; fi
           echo "stage=$stage" >> "$GITHUB_OUTPUT"; echo "stage: $stage"
+          if [ "$stage" = team ]; then
+            # resolve once, after the whole reviewer chain is done
+            waiting=$(bash .ai-workflows/scripts/review-chain.sh pending "$PR" "${{ inputs.owner }}" "${{ inputs.team_reviewers }}" | paste -sd, -)
+            if [ -n "$waiting" ]; then
+              echo "waiting for reviewers: $waiting"; echo "skip=true" >> "$GITHUB_OUTPUT"; echo "wait=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          fi
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > .ai-in/all.json
           # replies and /review stay on GITHUB_TOKEN on purpose: posted as the owner they
           # would fire pull_request_review again and loop.
@@ -98,7 +106,7 @@ jobs:
       # fewer than bot_max_reviews times (on open + once after changes). Otherwise go to the team.
       # Team stage: no automatic re-review; the reviewer is told and decides (approve or comment).
       - name: "[script] next step"
-        if: always() && steps.gather.outcome == 'success' && steps.apply.outcome != 'failure'
+        if: always() && steps.gather.outcome == 'success' && steps.apply.outcome != 'failure' && steps.gather.outputs.wait != 'true'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
@@ -115,13 +123,8 @@ jobs:
               gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "/review"; echo "next: bot re-review"; exit 0
             fi
             gh pr edit "$PR" -R "$GITHUB_REPOSITORY" --add-label "review:team" >/dev/null
-            # request with the owner's own login: GITHUB_TOKEN events would not start the reviewer's job.
-            # remove first so a reviewer that was pre-assigned at PR creation gets a fresh review_requested.
-            for r in ${{ inputs.team_reviewers }}; do r=${r//,/}
-              env -u GH_TOKEN gh api -X DELETE "repos/$GITHUB_REPOSITORY/pulls/$PR/requested_reviewers" -f "reviewers[]=$r" --silent || true
-              env -u GH_TOKEN gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/requested_reviewers" -f "reviewers[]=$r" --silent
-            done
-            echo "next: team review (${{ inputs.team_reviewers }})"
+            next=$(bash .ai-workflows/scripts/review-chain.sh start-next "$PR" "${{ inputs.owner }}" "${{ inputs.team_reviewers }}")
+            echo "next: team review, first reviewer: $next"
           elif [ "$changed" = true ]; then
             who=$(jq -r '[.[].user] | unique | map("@" + .) | join(" ")' .ai-in/comments.json)
             gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "$who 리뷰 반영했습니다. 확인 후 approve 또는 추가 코멘트 부탁드립니다."
