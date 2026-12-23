@@ -35,11 +35,11 @@ pending() {
 case "$cmd" in
   pending) pending "$3" "$4" ;;
   start-next)
-    next=$(pending "$3" "$4" | head -1)
+    all=$(pending "$3" "$4"); next=${all%%$'\n'*}   # first line; no head(1), it breaks the pipe under pipefail
     if [ -z "$next" ]; then echo none; exit 0; fi
     # the request only shows who is up in the PR UI; the dispatch is what starts the job
     gh api -X POST "repos/$repo/pulls/$pr/requested_reviewers" -f "reviewers[]=$next" --silent || true
-    gh workflow run ai.yml -R "$repo" -f job=review -f pr="$pr" -f owner="$3" -f reviewer="$next"
+    gh workflow run ai.yml -R "$repo" -f job=review -f pr="$pr" -f owner="$3" -f reviewer="$next" >&2
     echo "$next" ;;
   skip)
     gh pr comment "$pr" -R "$repo" --body "<!-- ai-review-skipped:$3 -->
