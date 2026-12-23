@@ -25,7 +25,7 @@ jobs:
       ISSUE: ${{ inputs.issue }}
     steps:
       - name: "[script] reset workspace"
-        run: rm -rf clean work .ai-workflows
+        run: find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
       - uses: actions/checkout@v5
         with: { path: clean, persist-credentials: false }
       - uses: actions/checkout@v5
@@ -49,6 +49,10 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           rsync -a --exclude=.git clean/ work/
+          # a fresh local git repo (trusted content, made outside the sandbox) so the AI can use git diff and the agent
+          # finds its project root here; the sandbox keeps .git read-only and apply-ai-changes never copies it back
+          git -C work init -q && git -C work -c core.hooksPath=/dev/null add -A \
+            && git -C work -c core.hooksPath=/dev/null -c user.name=base -c user.email=base@local commit -qm base
           mkdir -p work/.ai-in work/.ai-out
           # only the issue title and body (written by a repo member; ai.yml checks author_association). No comments.
           gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title,body \
