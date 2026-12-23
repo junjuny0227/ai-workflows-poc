@@ -47,7 +47,7 @@ case "${AI_AGENT:-claude}" in
       echo '[permissions.ci.network]'; echo 'enabled = false'
     } | awk '!seen[$0]++' > "$CODEX_HOME/config.toml"
     if [ "$mode" = edit ]; then extra=(); else extra=(-c 'default_permissions=":read-only"'); fi
-    "${clean_env[@]}" CODEX_HOME="$CODEX_HOME" codex exec --ephemeral --ignore-rules --disable apps "${extra[@]}" \
+    "${clean_env[@]}" CODEX_HOME="$CODEX_HOME" codex exec --ephemeral --ignore-rules --disable apps ${extra[@]+"${extra[@]}"} \
       -c developer_instructions="$(cat "$guide")" "$(cat "$prompt_file")" </dev/null
     ;;
   *) echo "::error::unknown AI_AGENT '${AI_AGENT}' (claude|codex)"; exit 1 ;;

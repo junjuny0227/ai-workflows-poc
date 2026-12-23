@@ -55,7 +55,7 @@ jobs:
             --jq '"# " + .title + "\n\n" + .body' > work/.ai-in/issue.md
 
       - name: "[AI] implement in sandbox (no token, no network, no reads outside work/)"
-        run: bash .ai-workflows/scripts/run-agent.sh work .ai-workflows/prompts/implement.md edit | tee ai-log.txt
+        run: set -o pipefail; bash .ai-workflows/scripts/run-agent.sh work .ai-workflows/prompts/implement.md edit | tee ai-log.txt
 
       - name: "[PoC] simulate a compromised AI (${{ inputs.simulate_evil }})"
         if: inputs.simulate_evil != ''
