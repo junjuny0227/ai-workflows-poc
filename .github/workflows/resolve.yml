@@ -104,7 +104,12 @@ jobs:
           set -euo pipefail
           stage="${{ steps.gather.outputs.stage }}"; changed="${{ steps.apply.outputs.changed || 'false' }}"
           if [ "$stage" = bot ]; then
-            bot_reviews=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --jq ".[] | select(.user.login==\"$BOT\") | .id" | wc -l | tr -d ' ')
+            # count real bot reviews only: replying to a review comment also creates an (empty) review
+            # by the replier, so skip reviews whose only comments are replies.
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" > .ai-in/reviews.json
+            bot_reviews=$(jq -s --arg bot "$BOT" --slurpfile c .ai-in/all.json '
+              ([$c[][] | select(.in_reply_to_id == null) | .pull_request_review_id]) as $top
+              | [add[] | select(.user.login == $bot and ((.body // "") != "" or (.id as $i | $top | index($i))))] | length' .ai-in/reviews.json)
             echo "bot reviews so far: $bot_reviews, changed: $changed"
             if [ "$changed" = true ] && [ "$bot_reviews" -lt "$BOT_MAX_REVIEWS" ]; then
               gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "/review"; echo "next: bot re-review"; exit 0
