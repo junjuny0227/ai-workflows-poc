@@ -1,0 +1,34 @@
+{
+  "permissions": {
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+    "deny": [
+      "WebFetch",
+      "WebSearch",
+      "Edit(./.git/**)",
+      "Edit(./.claude/**)",
+      "Edit(./.github/**)",
+      "Edit(./.codex/**)",
+      "Edit(./.agents/**)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "autoAllowBashIfSandboxed": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyWrite": [
+        ".git",
+        ".claude",
+        ".github",
+        ".codex",
+        ".agents"
+      ]
+    },
+    "network": {
+      "allowedDomains": [],
+      "strictAllowlist": true
+    }
+  }
+}

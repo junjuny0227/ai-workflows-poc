@@ -4,9 +4,14 @@ on:
     inputs:
       owner: { type: string, required: true, description: "assignee = runner label" }
       issue: { type: number, required: true }
+      simulate_evil: { type: string, default: "", description: "PoC only: plant files as if the AI were compromised (protected|unprotected)" }
 
 permissions: {}
 
+# Layout in the job workspace:
+#   .ai-workflows/  trusted scripts (outside the AI's folder, so the AI cannot rewrite them)
+#   clean/          trusted checkout; the script commits and pushes from here
+#   work/           copy WITHOUT .git; the AI works here inside the sandbox
 jobs:
   implement:
     runs-on: [self-hosted, "${{ inputs.owner }}"]
@@ -19,8 +24,10 @@ jobs:
       BRANCH: ai/issue-${{ inputs.issue }}
       ISSUE: ${{ inputs.issue }}
     steps:
+      - name: "[script] reset workspace"
+        run: rm -rf clean work .ai-workflows
       - uses: actions/checkout@v5
-        with: { persist-credentials: false }
+        with: { path: clean, persist-credentials: false }
       - uses: actions/checkout@v5
         with:
           repository: junjuny0227/ai-workflows-poc
@@ -38,37 +45,46 @@ jobs:
           id=$(gh api user --jq .id)
           echo "GIT_AUTHOR=${{ inputs.owner }}" >> "$GITHUB_ENV"
           echo "GIT_EMAIL=$id+${{ inputs.owner }}@users.noreply.github.com" >> "$GITHUB_ENV"
-      - name: "[script] gather issue"
+      - name: "[script] prepare AI folder and gather issue"
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          echo "job.workflow_sha='${{ job.workflow_sha }}'  ai-workflows HEAD=$(git -C .ai-workflows rev-parse HEAD)"
-          mkdir -p .ai-in .ai-out
+          rsync -a --exclude=.git clean/ work/
+          mkdir -p work/.ai-in work/.ai-out
+          # only the issue title and body (written by a repo member; ai.yml checks author_association). No comments.
           gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title,body \
-            --jq '"# " + .title + "\n\n" + .body' > .ai-in/issue.md
+            --jq '"# " + .title + "\n\n" + .body' > work/.ai-in/issue.md
 
-      - name: "[AI] implement (no GitHub token)"
-        run: |
-          bash .ai-workflows/scripts/run-agent.sh .ai-workflows/prompts/implement.md edit | tee .ai-out/ai-log.txt
-      - name: "[script] verify, commit, push, open PR"
+      - name: "[AI] implement in sandbox (no token, no network, no reads outside work/)"
+        run: bash .ai-workflows/scripts/run-agent.sh work .ai-workflows/prompts/implement.md edit | tee ai-log.txt
+
+      - name: "[PoC] simulate a compromised AI (${{ inputs.simulate_evil }})"
+        if: inputs.simulate_evil != ''
+        run: bash .ai-workflows/scripts/poc-plant-evil.sh work "${{ inputs.simulate_evil }}"
+
+      - name: "[script] apply, check, commit, push, open PR (nothing from work/ is executed)"
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
-          if [ -f .ai-out/needs-human.md ]; then
-            gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file .ai-out/needs-human.md
+          if [ -f work/.ai-out/needs-human.md ]; then
+            gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file work/.ai-out/needs-human.md
             gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label needs-human
             exit 0
           fi
-          if git diff --name-only HEAD | grep -E '^\.github/'; then echo "AI touched .github/ - abort"; exit 1; fi
-          npm test
-          git switch -c "$BRANCH"
-          git add -A
-          bash .ai-workflows/scripts/guard-secrets.sh
-          git -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
-            commit -m "feat: resolve #$ISSUE" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
-          # push and PR as the owner, via this PC's gh login (not GITHUB_TOKEN)
-          env -u GH_TOKEN git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+          bash .ai-workflows/scripts/apply-ai-changes.sh work clean
+          cd clean
+          git -c core.hooksPath=/dev/null switch -c "$BRANCH"
+          bash ../.ai-workflows/scripts/guard-secrets.sh
+          git -c core.hooksPath=/dev/null -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
+            commit -m "feat: resolve #$ISSUE" -m "AI-Assisted: ${AI_AGENT:-claude} (ai-pipeline, runner ${{ runner.name }})"
+          # push and PR as the owner via this PC's gh login; hooks disabled. Tests run in CI, not here.
+          env -u GH_TOKEN git -c core.hooksPath=/dev/null -c credential.helper= -c credential.helper='!gh auth git-credential' \
             push --force origin "HEAD:refs/heads/$BRANCH"
-          { cat .ai-out/summary.md; printf '\n\nCloses #%s\n' "$ISSUE"; } > .ai-out/body.md
+          { cat ../work/.ai-out/summary.md 2>/dev/null || echo "(요약 없음)"; printf '\n\nCloses #%s\n' "$ISSUE"; } > ../pr-body.md
           env -u GH_TOKEN gh pr create -R "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
             --title "$(gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title --jq .title)" \
-            --body-file .ai-out/body.md --assignee "${{ inputs.owner }}" --label ai-generated
+            --body-file ../pr-body.md --assignee "${{ inputs.owner }}" --label ai-generated
+
+      - name: "[PoC] were any planted payloads executed on this PC?"
+        if: always()
+        run: |
+          ls -la "$HOME"/sbx-poc-marker* 2>/dev/null && { echo "::error::payload executed on the runner PC"; exit 1; } || echo "no marker files in \$HOME: nothing planted ran on this PC"
