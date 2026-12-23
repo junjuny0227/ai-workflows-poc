@@ -39,7 +39,8 @@ case "${AI_AGENT:-claude}" in
       echo '[permissions.ci]'; echo 'extends = ":workspace"'
       echo '[permissions.ci.filesystem]'
       echo '":root" = "deny"'; echo '":minimal" = "read"'
-      for p in "$(dirname "$(command -v codex)")" "$codex_bin/../.." "$node_bin/../.." /opt/homebrew /usr/local; do
+      # codex and node binaries, including every directory on their symlink chains (e.g. packages/standalone/current -> releases/x)
+      for p in "$(dirname "$(command -v codex)")" "$codex_bin/../../.." "$node_bin/../.." /opt/homebrew /usr/local; do
         [ -d "$p" ] && echo "\"$(cd "$p" && pwd)\" = \"read\""
       done
       echo '[permissions.ci.filesystem.":workspace_roots"]'
