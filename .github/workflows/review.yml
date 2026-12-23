@@ -48,12 +48,16 @@ jobs:
           mkdir -p .ai-in .ai-out
           gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json title,body --jq '"# " + .title + "\n\n" + .body' > .ai-in/pr.md
           gh pr diff "$PR" -R "$GITHUB_REPOSITORY" > .ai-in/diff.patch
-          # earlier reviews (bot and previous reviewers in the chain): inline comments and review bodies
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" \
-            --jq '.[] | {user: .user.login, path, line, body}' > .ai-in/c.jsonl
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
-            --jq '.[] | select((.body // "") != "") | {user: .user.login, path: null, line: null, body}' >> .ai-in/c.jsonl
-          jq -s . .ai-in/c.jsonl > .ai-in/existing-comments.json
+          # earlier inline review comments (bot + previous reviewers) with a status taken from the author's reply.
+          # Replies and review summaries are not passed as findings: only inline comments reach the fix step.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > .ai-in/all-comments.json
+          jq -s 'add
+            | (map(select(.in_reply_to_id != null)) | map({key: (.in_reply_to_id | tostring), value: .body}) | from_entries) as $reply
+            | map(select(.in_reply_to_id == null)
+                  | {user: .user.login, path, line, body,
+                     status: (($reply[.id | tostring] // "") as $r
+                              | if $r == "" then "open" elif ($r | startswith("반영함")) then "applied" else "declined" end)})' \
+            .ai-in/all-comments.json > .ai-in/existing-comments.json
 
       - name: "[AI] review (no GitHub token)"
         run: |
@@ -73,15 +77,21 @@ jobs:
               if path and not l.startswith(("-", "\\", "diff ", "index ", "--- ")):
                   valid[path].add(n); n += 1
           r = json.load(open(".ai-out/review.json", encoding="utf-8"))
-          ok, rest = [], []
+          # a comment on a line outside the diff would make GitHub reject the whole review; move it to the
+          # nearest diff line of the same file (or the first diff line) so it still reaches the fix step
+          ok, moved = [], 0
+          first = next(((f, min(ls)) for f, ls in valid.items() if ls), None)
           for c in r.get("comments", []):
-              (ok if c.get("line") in valid.get(c.get("path"), ()) else rest).append(c)
+              f, ln = c.get("path"), c.get("line")
+              if ln in valid.get(f, ()): ok.append(c); continue
+              tgt = (f, min(valid[f], key=lambda x: abs(x - (ln or 0)))) if valid.get(f) else first
+              if not tgt: continue
+              ok.append({"path": tgt[0], "line": tgt[1], "body": f"(원래 위치 `{f}:{ln}`)\n\n{c.get('body')}"}); moved += 1
           body = "**AI 2차 리뷰** (review-pr)\n\n" + r.get("summary", "")
-          body += "".join(f"\n\n- `{c.get('path')}:{c.get('line')}` {c.get('body')}" for c in rest)
           out = {"commit_id": "${{ steps.head.outputs.sha }}", "event": "COMMENT", "body": body,
                  "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]} for c in ok]}
           json.dump(out, open(".ai-out/post.json", "w", encoding="utf-8"), ensure_ascii=False)
-          print(f"inline={len(ok)} moved_to_body={len(rest)}")
+          print(f"inline={len(ok)} re_anchored={moved}")
           EOF
           # posted with the reviewer's own gh login, so it is a human-account event and triggers resolve
           env -u GH_TOKEN gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input .ai-out/post.json \
