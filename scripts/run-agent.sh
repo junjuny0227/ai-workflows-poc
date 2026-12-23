@@ -12,7 +12,8 @@ workdir=$(cd "$1" && pwd) prompt_file=$(cd "$(dirname "$2")" && pwd)/$(basename 
 wf=$(cd "$(dirname "$0")/.." && pwd)
 guide="$wf/team-guide.md"
 clean_env=(env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${USER:-$(id -un)}" PATH="$PATH"
-           LANG="${LANG:-en_US.UTF-8}" TMPDIR="${TMPDIR:-/tmp}" TERM=dumb)
+           LANG="${LANG:-en_US.UTF-8}" TMPDIR="${TMPDIR:-/tmp}" TERM=dumb
+           GIT_CONFIG_GLOBAL=/dev/null npm_config_cache="$1/.ai-cache/npm" npm_config_update_notifier=false)
 echo "agent=${AI_AGENT:-claude} mode=$mode workdir=$workdir; env vars passed: $("${clean_env[@]}" env | cut -d= -f1 | tr '\n' ' ')"
 cd "$workdir"
 

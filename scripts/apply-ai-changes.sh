@@ -5,7 +5,7 @@
 set -euo pipefail
 work=$1 clean=$2
 rsync -a --delete --no-specials --no-devices \
-  --exclude=.git --exclude=.ai-in --exclude=.ai-out --exclude=node_modules "$work/" "$clean/"
+  --exclude=.git --exclude=.ai-in --exclude=.ai-out --exclude=.ai-cache --exclude=node_modules "$work/" "$clean/"
 cd "$clean"
 git -c core.hooksPath=/dev/null add -A
 fail=0
