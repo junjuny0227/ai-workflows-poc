@@ -54,7 +54,7 @@ jobs:
           jq -s 'add
             | (map(select(.in_reply_to_id != null)) | map({key: (.in_reply_to_id | tostring), value: .body}) | from_entries) as $reply
             | map(select(.in_reply_to_id == null)
-                  | {user: .user.login, path, line, body,
+                  | {user: .user.login, path, line: (.line // .original_line), body,
                      status: (($reply[.id | tostring] // "") as $r
                               | if $r == "" then "open" elif ($r | startswith("반영함")) then "applied" else "declined" end)})' \
             .ai-in/all-comments.json > .ai-in/existing-comments.json
