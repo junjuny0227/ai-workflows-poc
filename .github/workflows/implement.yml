@@ -69,7 +69,7 @@ jobs:
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
           if [ "$rc" = 0 ]; then
             gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file needs-human.md
-            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label needs-human
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels" -f "labels[]=needs-human" --silent
             exit 0
           fi
           rc=0; out summary.md > pr-body.md || rc=$?

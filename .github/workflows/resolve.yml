@@ -145,7 +145,8 @@ jobs:
             if [ "$changed" = true ] && [ "$bot_reviews" -lt "$BOT_MAX_REVIEWS" ]; then
               gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "/review"; echo "next: bot re-review"; exit 0
             fi
-            gh pr edit "$PR" -R "$GITHUB_REPOSITORY" --add-label "review:team" >/dev/null
+            # REST, not `gh pr edit`: the gh in Ubuntu's own repo (2.46) fails there on the removed classic Projects API
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/labels" -f "labels[]=review:team" --silent
             next=$(bash .ai-workflows/scripts/review-chain.sh start-next "$PR" "${{ inputs.owner }}" "${{ inputs.team_reviewers }}")
             echo "next: team review, first reviewer: $next"
           elif [ "$changed" = true ]; then
