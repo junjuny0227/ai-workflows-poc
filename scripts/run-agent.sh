@@ -41,15 +41,19 @@ case "${AI_AGENT:-claude}" in
       echo '[permissions.ci.filesystem]'
       echo '":root" = "deny"'; echo '":minimal" = "read"'
       # codex and node binaries, including every directory on their symlink chains (e.g. packages/standalone/current -> releases/x)
-      for p in "$(dirname "$(command -v codex)")" "$codex_bin/../../.." "$node_bin/../.." /opt/homebrew /usr/local; do
-        [ -d "$p" ] && echo "\"$(cd "$p" && pwd)\" = \"read\""
+      for p in "$(dirname "$(command -v codex)")" "$codex_bin/../../.." "$(dirname "$(command -v node)")" "$node_bin/.." /opt/homebrew /usr/local; do
+        [ -d "$p" ] || continue
+        p=$(cd "$p" && pwd -P)
+        # with /usr/bin/node or /usr/local/bin/codex the "../.." above would open the whole disk or the home folder
+        case "$HOME/" in "${p%/}/"*) continue ;; esac
+        echo "\"$p\" = \"read\""
       done
       echo '[permissions.ci.filesystem.":workspace_roots"]'
       echo '"." = "write"'; echo '".github" = "read"'; echo '".claude" = "read"'
       echo '[permissions.ci.network]'; echo 'enabled = false'
     } | awk '!seen[$0]++' > "$CODEX_HOME/config.toml"
-    if [ "$mode" = edit ]; then extra=(); else extra=(-c 'default_permissions=":read-only"'); fi
-    "${clean_env[@]}" CODEX_HOME="$CODEX_HOME" codex exec --ephemeral --ignore-rules --disable apps ${extra[@]+"${extra[@]}"} \
+    # review uses the same profile: ":read-only" would allow reading the whole disk, and work/ is thrown away anyway
+    "${clean_env[@]}" CODEX_HOME="$CODEX_HOME" codex exec --ephemeral --ignore-rules --disable apps \
       -c developer_instructions="$(cat "$guide")" "$(cat "$prompt_file")" </dev/null
     ;;
   *) echo "::error::unknown AI_AGENT '${AI_AGENT}' (claude|codex)"; exit 1 ;;

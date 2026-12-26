@@ -48,12 +48,7 @@ jobs:
       - name: "[script] prepare AI folder and gather issue"
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          rsync -a --exclude=.git clean/ work/
-          # a fresh local git repo (trusted content, made outside the sandbox) so the AI can use git diff and the agent
-          # finds its project root here; the sandbox keeps .git read-only and apply-ai-changes never copies it back
-          git -C work init -q && git -C work -c core.hooksPath=/dev/null add -A \
-            && git -C work -c core.hooksPath=/dev/null -c user.name=base -c user.email=base@local commit -qm base
-          mkdir -p work/.ai-in work/.ai-out
+          bash .ai-workflows/scripts/prepare-work.sh clean work
           # only the issue title and body (written by a repo member; ai.yml checks author_association). No comments.
           gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title,body \
             --jq '"# " + .title + "\n\n" + .body' > work/.ai-in/issue.md
@@ -69,11 +64,17 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
-          if [ -f work/.ai-out/needs-human.md ]; then
-            gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file work/.ai-out/needs-human.md
+          out() { bash "$GITHUB_WORKSPACE/.ai-workflows/scripts/read-ai-output.sh" "$GITHUB_WORKSPACE/work" "$1"; }
+          rc=0; out needs-human.md > needs-human.md || rc=$?     # 3 = the AI did not write it
+          [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit 1
+          if [ "$rc" = 0 ]; then
+            gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file needs-human.md
             gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label needs-human
             exit 0
           fi
+          rc=0; out summary.md > pr-body.md || rc=$?
+          case "$rc" in 0) ;; 3) echo "(요약 없음)" > pr-body.md ;; *) exit 1 ;; esac
+          printf '\n\nCloses #%s\n' "$ISSUE" >> pr-body.md
           bash .ai-workflows/scripts/apply-ai-changes.sh work clean
           cd clean
           git -c core.hooksPath=/dev/null switch -c "$BRANCH"
@@ -83,7 +84,6 @@ jobs:
           # push and PR as the owner via this PC's gh login; hooks disabled. Tests run in CI, not here.
           env -u GH_TOKEN git -c core.hooksPath=/dev/null -c credential.helper= -c credential.helper='!gh auth git-credential' \
             push --force origin "HEAD:refs/heads/$BRANCH"
-          { cat ../work/.ai-out/summary.md 2>/dev/null || echo "(요약 없음)"; printf '\n\nCloses #%s\n' "$ISSUE"; } > ../pr-body.md
           env -u GH_TOKEN gh pr create -R "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
             --title "$(gh issue view "$ISSUE" -R "$GITHUB_REPOSITORY" --json title --jq .title)" \
             --body-file ../pr-body.md --assignee "${{ inputs.owner }}" --label ai-generated

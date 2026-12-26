@@ -9,6 +9,8 @@ on:
 
 permissions: {}
 
+# Same job layout and rules as implement.yml: .ai-workflows/ and clean/ are trusted, the AI only sees work/ (sandbox),
+# nothing from work/ is executed outside the sandbox. state/ holds what the script gathered (the AI gets a copy).
 jobs:
   review:
     runs-on: [self-hosted, "${{ inputs.reviewer }}"]
@@ -20,6 +22,8 @@ jobs:
     env:
       PR: ${{ inputs.pr }}
     steps:
+      - name: "[script] reset workspace"
+        run: find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
       - name: "[script] check reviewer gh login"
         run: |
           login=$(gh api user --jq .login 2>/dev/null || true)
@@ -30,10 +34,10 @@ jobs:
         id: head
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid \
-            --jq '"ref=" + .headRefName, "sha=" + .headRefOid' >> "$GITHUB_OUTPUT"
+          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid,baseRefName \
+            --jq '"ref=" + .headRefName, "sha=" + .headRefOid, "base=" + .baseRefName' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
-        with: { ref: "${{ steps.head.outputs.ref }}", persist-credentials: false }
+        with: { ref: "${{ steps.head.outputs.ref }}", path: clean, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v5
         with:
           repository: junjuny0227/ai-workflows-poc
@@ -45,38 +49,42 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
-          mkdir -p .ai-in .ai-out
-          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json title,body --jq '"# " + .title + "\n\n" + .body' > .ai-in/pr.md
-          gh pr diff "$PR" -R "$GITHUB_REPOSITORY" > .ai-in/diff.patch
+          mkdir -p state
+          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json title,body --jq '"# " + .title + "\n\n" + .body' > state/pr.md
+          gh pr diff "$PR" -R "$GITHUB_REPOSITORY" > state/diff.patch
           # earlier inline review comments (bot + previous reviewers) with a status taken from the author's reply.
           # Replies and review summaries are not passed as findings: only inline comments reach the fix step.
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > .ai-in/all-comments.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > state/all-comments.json
           jq -s 'add
             | (map(select(.in_reply_to_id != null)) | map({key: (.in_reply_to_id | tostring), value: .body}) | from_entries) as $reply
             | map(select(.in_reply_to_id == null)
                   | {user: .user.login, path, line: (.line // .original_line), body,
                      status: (($reply[.id | tostring] // "") as $r
                               | if $r == "" then "open" elif ($r | startswith("반영함")) then "applied" else "declined" end)})' \
-            .ai-in/all-comments.json > .ai-in/existing-comments.json
+            state/all-comments.json > state/existing-comments.json
 
-      - name: "[AI] review (no GitHub token)"
+      - name: "[script] prepare AI folder"
+        env: { BASE: "${{ steps.head.outputs.base }}" }
         run: |
-          bash .ai-workflows/scripts/run-agent.sh .ai-workflows/prompts/review.md review | tee .ai-out/ai-log.txt
-          git diff --quiet || { echo "::error::리뷰 단계에서 소스가 바뀌었습니다"; exit 1; }
+          bash .ai-workflows/scripts/prepare-work.sh clean work "origin/$BASE" restore
+          cp state/pr.md state/diff.patch state/existing-comments.json work/.ai-in/
+      - name: "[AI] review in sandbox (no token, no network, no reads outside work/)"
+        run: set -o pipefail; bash .ai-workflows/scripts/run-agent.sh work .ai-workflows/prompts/review.md review | tee ai-log.txt
       - name: "[script] post review as the reviewer"
         run: |
           set -euo pipefail
+          bash .ai-workflows/scripts/read-ai-output.sh work review.json > state/review.json
           # keep only comments whose line exists on the RIGHT side of the diff; others go to the body
           python3 - <<'EOF'
           import json, re
           valid, path, n = {}, None, 0
-          for l in open(".ai-in/diff.patch", encoding="utf-8"):
+          for l in open("state/diff.patch", encoding="utf-8"):
               if l.startswith("+++ "): path = l[6:].strip(); valid.setdefault(path, set()); continue
               m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", l)
               if m: n = int(m.group(1)); continue
               if path and not l.startswith(("-", "\\", "diff ", "index ", "--- ")):
                   valid[path].add(n); n += 1
-          r = json.load(open(".ai-out/review.json", encoding="utf-8"))
+          r = json.load(open("state/review.json", encoding="utf-8"))
           # a comment on a line outside the diff would make GitHub reject the whole review; move it to the
           # nearest diff line of the same file (or the first diff line) so it still reaches the fix step
           ok, moved = [], 0
@@ -90,11 +98,11 @@ jobs:
           body = "**AI 2차 리뷰** (review-pr)\n\n" + r.get("summary", "")
           out = {"commit_id": "${{ steps.head.outputs.sha }}", "event": "COMMENT", "body": body,
                  "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]} for c in ok]}
-          json.dump(out, open(".ai-out/post.json", "w", encoding="utf-8"), ensure_ascii=False)
+          json.dump(out, open("state/post.json", "w", encoding="utf-8"), ensure_ascii=False)
           print(f"inline={len(ok)} re_anchored={moved}")
           EOF
           # posted with the reviewer's own gh login, so it is a human-account event and triggers resolve
-          env -u GH_TOKEN gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input .ai-out/post.json \
+          env -u GH_TOKEN gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input state/post.json \
             --jq '"review posted by " + .user.login'
 
       - name: "[script] hand over to the next reviewer"

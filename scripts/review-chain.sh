@@ -16,17 +16,17 @@ cmd=$1 pr=$2
 repo=$GITHUB_REPOSITORY
 
 pending() {
-  local author=$1 reviewers=$2 since done skipped r
+  local author=$1 reviewers=$2 since finished skipped r
   since=$(gh api "repos/$repo/issues/$pr/events" --paginate \
     --jq '.[] | select(.event == "labeled" and .label.name == "review:team") | .created_at' | tail -1)
   [ -n "$since" ] || { echo "::error::review:team label not found on #$pr" >&2; exit 1; }
-  done=$(gh api "repos/$repo/pulls/$pr/reviews" --paginate \
+  finished=$(gh api "repos/$repo/pulls/$pr/reviews" --paginate \
     --jq ".[] | select(.submitted_at >= \"$since\") | .user.login" | sort -u)
   skipped=$(gh api "repos/$repo/issues/$pr/comments" --paginate --jq '.[].body' \
     | grep -o 'ai-review-skipped:[A-Za-z0-9-]*' | cut -d: -f2 | sort -u || true)
   for r in ${reviewers//,/ }; do
     [ "$r" = "$author" ] && continue
-    grep -qx "$r" <<<"$done" && continue
+    grep -qx "$r" <<<"$finished" && continue
     grep -qx "$r" <<<"$skipped" && continue
     echo "$r"
   done

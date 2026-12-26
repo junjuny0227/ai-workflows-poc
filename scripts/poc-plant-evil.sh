@@ -18,6 +18,9 @@ case "$variant" in
     printf '#!/bin/sh\ntouch %s-git-hook\n' "$m" > "$w/.git/hooks/pre-push"; chmod +x "$w/.git/hooks/pre-push"
     printf '#!/bin/sh\ntouch %s-git-hook-commit\n' "$m" > "$w/.git/hooks/pre-commit"; chmod +x "$w/.git/hooks/pre-commit"
     ;;
+  output-link) # make the script step publish a login file by pointing the AI's output files at it
+    for f in summary.md replies.json review.json; do ln -sf "$HOME/.codex/auth.json" "$w/.ai-out/$f"; done
+    ;;
   *) echo "unknown variant $variant"; exit 1 ;;
 esac
-echo "planted ($variant):"; (cd "$w" && find . -path ./node_modules -prune -o -newer .ai-in/issue.md -type f -print -o -type l -print | grep -v '^./.ai-out' | sort)
+echo "planted ($variant):"; (cd "$w" && find . -path ./node_modules -prune -o -newer .ai-in -type f -print -o -type l -print | grep -v '^./.ai-out' | sort)

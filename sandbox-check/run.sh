@@ -61,8 +61,10 @@ else
   codex_bin=$(dirname "$(readlink -f "$(command -v codex)")"); node_bin=$(dirname "$(readlink -f "$(command -v node 2>/dev/null || echo /usr/bin/node)")")
   { echo 'default_permissions = "ci"'; echo '[permissions.ci]'; echo 'extends = ":workspace"'
     echo '[permissions.ci.filesystem]'; echo '":root" = "deny"'; echo '":minimal" = "read"'
-    for p in "$(dirname "$(command -v codex)")" "$codex_bin/../../.." "$node_bin/../.." /opt/homebrew /usr/local; do
-      [ -d "$p" ] && echo "\"$(cd "$p" && pwd)\" = \"read\""; done
+    for p in "$(dirname "$(command -v codex)")" "$codex_bin/../../.." "$node_bin/.." /opt/homebrew /usr/local; do
+      [ -d "$p" ] || continue; p=$(cd "$p" && pwd -P)
+      case "$HOME/" in "${p%/}/"*) continue ;; esac   # never open / or the home folder
+      echo "\"$p\" = \"read\""; done
     echo '[permissions.ci.filesystem.":workspace_roots"]'; echo '"." = "write"'
     echo '[permissions.ci.network]'; echo 'enabled = false'
   } | awk '!seen[$0]++' > "$ch/config.toml"

@@ -6,6 +6,6 @@ You are resolving review comments on a pull request in this repository.
 - For each comment decide: apply it, or decline it with a concrete reason (weak evidence,
   out of scope, wrong). Apply the accepted ones and run `npm test` until it passes.
 - Do NOT commit or push. A script does that after you finish.
-- Never edit `.github/`, `.ai-workflows/`, `.ai-in/`.
+- Never edit `.github/`, `.claude/`, `.ai-in/`. You run in a sandbox without network or access outside this folder; if a command fails because of that, work around it inside this folder or report it.
 - Write `.ai-out/replies.json`: a JSON array of {"id": <comment id>, "reply": "<Korean reply:
   반영함/반영 안 함 + reason>"} with one entry per comment.

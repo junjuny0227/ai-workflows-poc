@@ -7,9 +7,12 @@ on:
       bot_login: { type: string, required: true, description: "1st-review bot account, e.g. themoment-code-assist[bot]" }
       team_reviewers: { type: string, required: true, description: "comma-separated 2nd reviewers, in review order" }
       bot_max_reviews: { type: number, default: 2, description: "bot reviews: on open + once after changes" }
+      simulate_evil: { type: string, default: "", description: "PoC only, see implement.yml" }
 
 permissions: {}
 
+# Same job layout and rules as implement.yml: .ai-workflows/ and clean/ are trusted, the AI only sees work/ (sandbox),
+# nothing from work/ is executed outside the sandbox. state/ holds what the script gathered (the AI gets a copy).
 jobs:
   resolve:
     runs-on: [self-hosted, "${{ inputs.owner }}"]
@@ -23,12 +26,16 @@ jobs:
       BOT: ${{ inputs.bot_login }}
       BOT_MAX_REVIEWS: ${{ inputs.bot_max_reviews }}
     steps:
+      - name: "[script] reset workspace"
+        run: find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
       - name: "[script] find PR head"
         id: head
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: echo "ref=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)" >> "$GITHUB_OUTPUT"
+        run: |
+          gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName,baseRefName \
+            --jq '"ref=" + .headRefName, "base=" + .baseRefName' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
-        with: { ref: "${{ steps.head.outputs.ref }}", persist-credentials: false }
+        with: { ref: "${{ steps.head.outputs.ref }}", path: clean, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v5
         with:
           repository: junjuny0227/ai-workflows-poc
@@ -51,7 +58,7 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
-          mkdir -p .ai-in .ai-out
+          mkdir -p state
           # stage: "team" once the PR got the review:team label, otherwise still the bot (1st) stage
           if gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx 'review:team'; then
             stage=team; else stage=bot; fi
@@ -63,50 +70,66 @@ jobs:
               echo "waiting for reviewers: $waiting"; echo "skip=true" >> "$GITHUB_OUTPUT"; echo "wait=true" >> "$GITHUB_OUTPUT"; exit 0
             fi
           fi
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > .ai-in/all.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" > state/all.json
           # replies and /review stay on GITHUB_TOKEN on purpose: posted as the owner they
           # would fire pull_request_review again and loop.
           # top-level comments that nobody has replied to yet
           jq -s 'add | (map(select(.in_reply_to_id != null) | .in_reply_to_id)) as $replied
                  | map(select(.in_reply_to_id == null and (.id as $i | $replied | index($i) | not)))
-                 | map({id, user: .user.login, path, line, body})' .ai-in/all.json > .ai-in/comments.json
-          n=$(jq length .ai-in/comments.json); echo "open comments: $n"
+                 | map({id, user: .user.login, path, line, body})' state/all.json > state/comments.json
+          n=$(jq length state/comments.json); echo "open comments: $n"
           [ "$n" -gt 0 ] || echo "skip=true" >> "$GITHUB_OUTPUT"
 
-      - name: "[AI] resolve (no GitHub token)"
+      - name: "[script] prepare AI folder"
         if: steps.gather.outputs.skip != 'true'
+        env: { BASE: "${{ steps.head.outputs.base }}" }
         run: |
-          bash .ai-workflows/scripts/run-agent.sh .ai-workflows/prompts/resolve.md edit | tee .ai-out/ai-log.txt
-      - name: "[script] verify, push, reply"
+          bash .ai-workflows/scripts/prepare-work.sh clean work "origin/$BASE" refuse
+          cp state/comments.json work/.ai-in/
+      - name: "[AI] resolve in sandbox (no token, no network, no reads outside work/)"
+        if: steps.gather.outputs.skip != 'true'
+        run: set -o pipefail; bash .ai-workflows/scripts/run-agent.sh work .ai-workflows/prompts/resolve.md edit | tee ai-log.txt
+      - name: "[PoC] simulate a compromised AI (${{ inputs.simulate_evil }})"
+        if: inputs.simulate_evil != '' && steps.gather.outputs.skip != 'true'
+        run: bash .ai-workflows/scripts/poc-plant-evil.sh work "${{ inputs.simulate_evil }}"
+
+      - name: "[script] apply, check, push, reply (nothing from work/ is executed)"
         id: apply
         if: steps.gather.outputs.skip != 'true'
-        env: { GH_TOKEN: "${{ github.token }}" }
+        env: { GH_TOKEN: "${{ github.token }}", REF: "${{ steps.head.outputs.ref }}" }
         run: |
           set -euo pipefail
-          if git diff --name-only HEAD | grep -E '^\.github/'; then echo "AI touched .github/ - abort"; exit 1; fi
-          npm test
+          bash .ai-workflows/scripts/read-ai-output.sh work replies.json > state/ai-replies.json
+          # the AI may only answer the comments it was given, one reply each
+          jq -c --slurpfile c state/comments.json '($c[0] | map(.id)) as $ids
+            | map(select((.id as $i | $ids | index($i)) and (.reply | type == "string"))) | unique_by(.id) | .[]' \
+            state/ai-replies.json > state/replies.jsonl
+          bash .ai-workflows/scripts/apply-ai-changes.sh work clean
           sha=""
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            bash .ai-workflows/scripts/guard-secrets.sh
-            git -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
-              commit -m "fix: apply review comments on #$PR" -m "AI-Assisted: claude-code (ai-pipeline, runner ${{ runner.name }})"
-            env -u GH_TOKEN git -c credential.helper= -c credential.helper='!gh auth git-credential' \
-              push origin "HEAD:refs/heads/${{ steps.head.outputs.ref }}"
+          if ! git -C clean diff --cached --quiet; then
+            cd clean
+            bash ../.ai-workflows/scripts/guard-secrets.sh
+            git -c core.hooksPath=/dev/null -c user.name="$GIT_AUTHOR" -c user.email="$GIT_EMAIL" \
+              commit -m "fix: apply review comments on #$PR" -m "AI-Assisted: ${AI_AGENT:-claude} (ai-pipeline, runner ${{ runner.name }})"
+            # hooks disabled; tests run in CI, not here
+            env -u GH_TOKEN git -c core.hooksPath=/dev/null -c credential.helper= -c credential.helper='!gh auth git-credential' \
+              push origin "HEAD:refs/heads/$REF"
             sha=$(git rev-parse --short HEAD)
+            cd ..
           fi
           echo "changed=$([ -n "$sha" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          jq -c '.[]' .ai-out/replies.json | while read -r r; do
+          while read -r r; do
             id=$(jq -r .id <<<"$r"); body=$(jq -r .reply <<<"$r")
             if [ -n "$sha" ] && [[ "$body" == 반영함* ]]; then body="$body (commit $sha)"; fi
             gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/comments/$id/replies" -f body="$body" >/dev/null
-          done
+          done < state/replies.jsonl
 
       # Bot stage: re-review by the bot only if this round changed code and the bot has reviewed
       # fewer than bot_max_reviews times (on open + once after changes). Otherwise go to the team.
       # Team stage: no automatic re-review; the reviewer is told and decides (approve or comment).
       - name: "[script] next step"
-        if: always() && steps.gather.outcome == 'success' && steps.apply.outcome != 'failure' && steps.gather.outputs.wait != 'true'
+        # if the AI or apply step failed, stop here: do not hand the PR on as if it were resolved
+        if: steps.gather.outputs.wait != 'true' && (steps.gather.outputs.skip == 'true' || steps.apply.outcome == 'success')
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
@@ -114,10 +137,10 @@ jobs:
           if [ "$stage" = bot ]; then
             # count real bot reviews only: replying to a review comment also creates an (empty) review
             # by the replier, so skip reviews whose only comments are replies.
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" > .ai-in/reviews.json
-            bot_reviews=$(jq -s --arg bot "$BOT" --slurpfile c .ai-in/all.json '
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" > state/reviews.json
+            bot_reviews=$(jq -s --arg bot "$BOT" --slurpfile c state/all.json '
               ([$c[][] | select(.in_reply_to_id == null) | .pull_request_review_id]) as $top
-              | [add[] | select(.user.login == $bot and ((.body // "") != "" or (.id as $i | $top | index($i))))] | length' .ai-in/reviews.json)
+              | [add[] | select(.user.login == $bot and ((.body // "") != "" or (.id as $i | $top | index($i))))] | length' state/reviews.json)
             echo "bot reviews so far: $bot_reviews, changed: $changed"
             if [ "$changed" = true ] && [ "$bot_reviews" -lt "$BOT_MAX_REVIEWS" ]; then
               gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "/review"; echo "next: bot re-review"; exit 0
@@ -126,7 +149,12 @@ jobs:
             next=$(bash .ai-workflows/scripts/review-chain.sh start-next "$PR" "${{ inputs.owner }}" "${{ inputs.team_reviewers }}")
             echo "next: team review, first reviewer: $next"
           elif [ "$changed" = true ]; then
-            who=$(jq -r '[.[].user] | unique | map("@" + .) | join(" ")' .ai-in/comments.json)
+            who=$(jq -r '[.[].user] | unique | map("@" + .) | join(" ")' state/comments.json)
             gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "$who 리뷰 반영했습니다. 확인 후 approve 또는 추가 코멘트 부탁드립니다."
             echo "next: reviewer confirms"
           fi
+
+      - name: "[PoC] were any planted payloads executed on this PC?"
+        if: always()
+        run: |
+          ls -la "$HOME"/sbx-poc-marker* 2>/dev/null && { echo "::error::payload executed on the runner PC"; exit 1; } || echo "no marker files in \$HOME: nothing planted ran on this PC"
