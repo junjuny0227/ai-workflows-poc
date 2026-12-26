@@ -1,0 +1,2 @@
+# Scripts run in bash on WSL; a CRLF checkout on Windows breaks them.
+*.sh text eol=lf

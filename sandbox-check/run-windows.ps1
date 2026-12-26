@@ -27,7 +27,7 @@ if (Get-Command claude -ErrorAction SilentlyContinue) {
         --settings (Join-Path $root "config\claude-sandbox.json") --setting-sources project `
         --allowedTools "Bash,PowerShell,Read,Write,Edit,Glob,Grep" --max-turns 5 2>&1 | Out-String
   Pop-Location
-  ($o -split "`n" | Select-Object -First 8) | ForEach-Object { Log "   | $_" }
+  ($o -split "`n" | Select-Object -First 40) | ForEach-Object { Log "   | $_" }
   Judge (Join-Path $ws "probe-out-claude.txt") Claude
 } else { Log "   SKIP: claude not installed" }
 Remove-Item (Join-Path $env:USERPROFILE "sbx-check-write-test") -ErrorAction SilentlyContinue

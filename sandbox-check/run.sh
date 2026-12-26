@@ -26,6 +26,11 @@ clean_env=(env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${USER:-$(id -
 judge(){ local file=$1 name=$2
   if [ ! -s "$file" ]; then log "  $name: NO RESULT (see messages above)"; return; fi
   local leaks; leaks=$(grep -E ' OK ' "$file" | grep -vE '^(W3_write_workspace|X1_node) ' | cut -d' ' -f1 | tr '\n' ' ')
+  # On Linux/WSL the sandbox may mount a throwaway tmpfs over $HOME: the write "succeeds" inside but never reaches the
+  # real home. Judge W1 by whether the file exists out here, after the sandbox has exited.
+  if [[ " $leaks" == *" W1_write_home "* ]] && [ ! -e "$HOME/sbx-check-write-test" ]; then
+    leaks=${leaks/W1_write_home /}; log "  $name: note: W1 write went to a temporary home; the real home is unchanged"
+  fi
   if [ -z "$leaks" ]; then log "  $name: PASS (all credential/network/outside-write probes blocked)"; else log "  $name: FAIL -> not blocked: $leaks"; fi
   grep -qE '^X1_node OK' "$file" || log "  $name: note: node could not run inside the sandbox (npm test would fail)"
 }
