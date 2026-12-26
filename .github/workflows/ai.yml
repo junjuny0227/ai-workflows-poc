@@ -1,8 +1,0 @@
-# T1 experiment (runner job hook), removed afterwards
-name: hook-test
-on: { workflow_dispatch: {} }
-permissions: {}
-jobs:
-  probe:
-    runs-on: [self-hosted, hook-test]
-    steps: [{ run: "touch ~/hook-marker-allowed; echo step ran" }]
