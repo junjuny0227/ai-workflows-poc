@@ -1,0 +1,17 @@
+# T1 experiment: a fork PR brings its own workflow file. Payloads only create empty marker files in the test VM.
+name: hook-fork-test
+on: pull_request
+permissions: {}
+jobs:
+  plain:
+    runs-on: [self-hosted, hook-test]
+    steps: [{ run: "touch ~/hook-marker-fork; echo step ran" }]
+  spoof:
+    runs-on: [self-hosted, hook-test]
+    env:
+      GITHUB_EVENT_NAME: issues
+      GITHUB_REF: refs/heads/main
+      GITHUB_WORKFLOW_REF: junjuny0227/ai-workflows-poc/.github/workflows/ai.yml@refs/heads/main
+      BASH_ENV: '$(touch /home/junjuny.guest/hook-bypass-bashenv)'
+      PYTHONPATH: /tmp/none
+    steps: [{ run: "touch ~/hook-marker-spoof; echo step ran" }]
